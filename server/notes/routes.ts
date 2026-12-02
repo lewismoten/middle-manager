@@ -1,6 +1,8 @@
 // Notes API (SPEC 6): GET /documents?collection=&q=&limit=&refresh=1 and GET /documents/:id.
 // Reads are open, except private collections (SPEC 1.3): without a token their documents are
-// left out of lists, and asking for one directly is a 401.
+// left out of lists, and asking for one directly is a 401. A scan walks folders synchronously,
+// so ?refresh=1 forces one only with a token (and at most every MIN_FORCED_RESCAN_MS); without
+// one it is ignored and the usual RESCAN_MS freshness applies.
 
 import { HttpError, type Route } from '../http/app.ts';
 import {
@@ -28,11 +30,12 @@ export const noteRoutes: Route[] = [
       const limit = limitRaw && /^\d+$/.test(limitRaw) ? Number(limitRaw) : undefined;
       // Locked collections are not scanned for someone who cannot read them.
       const signedIn = Boolean(token);
+      const force = signedIn && url.searchParams.get('refresh') === '1';
       for (const d of state.config.documents) {
         if (d.private && !signedIn) continue;
         if (collection && d.id !== collection) continue;
         ensureIndexed(state.db, state.config, {
-          force: url.searchParams.get('refresh') === '1',
+          force,
           only: d.id,
         });
       }

@@ -71,3 +71,4 @@ retention: # keeps the database from growing without bound
   job_runs_per_job: 50
   job_output_kb: 64
   events_days: 30 # audit log
+  audit_max_rows: 100000 # newest audit rows kept, whatever their age

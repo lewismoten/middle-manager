@@ -38,7 +38,7 @@ export function capOutput(output: string, kb: number): { output: string; truncat
  * - plan_readings older than plan_readings_days (by read_at)
  * - finished runs that ended more than runs_days ago (running rows are kept)
  * - job_runs beyond the newest job_runs_per_job for each job
- * - audit rows older than events_days
+ * - audit rows older than events_days, and all but the newest audit_max_rows
  * - job_runs.output longer than job_output_kb is cut and marked truncated
  */
 export function runRetention(db: Db, r: RetentionConfig, now = new Date()): RetentionResult {
@@ -71,9 +71,9 @@ export function runRetention(db: Db, r: RetentionConfig, now = new Date()): Rete
         )
         .run(r.job_runs_per_job).changes,
     );
-    result.deleted.audit = Number(
-      db.prepare('DELETE FROM audit WHERE at < ?').run(cutoff(now, r.events_days)).changes,
-    );
+    result.deleted.audit =
+      Number(db.prepare('DELETE FROM audit WHERE at < ?').run(cutoff(now, r.events_days)).changes) +
+      trimAudit(db, r.audit_max_rows);
     const limit = r.job_output_kb * 1024;
     const big = db
       .prepare('SELECT id, output FROM job_runs WHERE length(CAST(output AS BLOB)) > ?')
@@ -89,6 +89,17 @@ export function runRetention(db: Db, r: RetentionConfig, now = new Date()): Rete
     throw err;
   }
   return result;
+}
+
+/** Deletes all but the newest `keep` audit rows. Ids grow with time, so this is by id. */
+export function trimAudit(db: Db, keep: number): number {
+  return Number(
+    db
+      .prepare(
+        'DELETE FROM audit WHERE id <= (SELECT id FROM audit ORDER BY id DESC LIMIT 1 OFFSET ?)',
+      )
+      .run(keep).changes,
+  );
 }
 
 /** Runs retention now and then once a day. Returns a stop function. */

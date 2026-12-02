@@ -488,6 +488,56 @@ describe('scheduler runs', () => {
     expect(r.output).toMatch(/started\n[\s\S]*timed out after 1 s/);
   });
 
+  const alive = (pid: number) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  it.skipIf(process.platform !== 'linux')(
+    'stops a child that left the process group with setsid at the timeout',
+    async () => {
+      const config = testConfig();
+      const db = memoryDb(config);
+      const s = new Scheduler(db, config, { killGraceMs: 200 });
+      const job = shellJob(db, 'setsid sleep 30 & echo "pid=$!"', { timeout_s: 1 });
+      const t = Date.now();
+      const r = await s.run(job, 'manual', null).done;
+      expect(Date.now() - t).toBeLessThan(5000);
+      expect(r.exit_code).toBe(TIMEOUT_EXIT);
+      const pid = Number(/pid=(\d+)/.exec(r.output ?? '')?.[1]);
+      expect(pid).toBeGreaterThan(0);
+      await new Promise((ok) => setTimeout(ok, 100));
+      expect(alive(pid)).toBe(false);
+      expect(s.isRunning(job.id)).toBe(false);
+    },
+  );
+
+  it.skipIf(process.platform !== 'linux')(
+    'ends the run after the grace even when a detached child cannot be found',
+    async () => {
+      const config = testConfig();
+      const db = memoryDb(config);
+      const s = new Scheduler(db, config, { killGraceMs: 200 });
+      // env -i drops the run marker, so only the give-up path can end this run.
+      const job = shellJob(db, 'env -i setsid sleep 30 & echo "pid=$!"', { timeout_s: 1 });
+      const t = Date.now();
+      const r = await s.run(job, 'manual', null).done;
+      const pid = Number(/pid=(\d+)/.exec(r.output ?? '')?.[1]);
+      try {
+        expect(Date.now() - t).toBeLessThan(5000);
+        expect(r.exit_code).toBe(TIMEOUT_EXIT);
+        expect(r.output).toMatch(/detached child kept its output open/);
+        expect(s.isRunning(job.id)).toBe(false);
+      } finally {
+        if (pid > 0 && alive(pid)) process.kill(pid, 'SIGKILL');
+      }
+    },
+  );
+
   it('caps output while it streams', async () => {
     const config = testConfig({ retention: { job_output_kb: 1 } });
     const db = memoryDb(config);

@@ -581,7 +581,12 @@ paths:
           description: Title or path contains
           schema: { type: string }
         - { in: query, name: limit, schema: { type: integer, default: 500, maximum: 2000 } }
-        - { in: query, name: refresh, description: Rescan now, schema: { enum: ['1'] } }
+        - {
+            in: query,
+            name: refresh,
+            description: 'Rescan now (needs a token; otherwise ignored), at most every 2 s',
+            schema: { enum: ['1'] },
+          }
       responses:
         '200':
           description: '{ now, collections[], documents[], total, limit }'

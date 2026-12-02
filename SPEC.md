@@ -88,7 +88,7 @@ collectors:          # importers; each can be scheduled as a job
   - { id: hermes-kanban, kind: hermes-kanban, path: ~/.hermes/kanban/boards }
   - { id: hermes-cron, kind: hermes-cron, path: ~/.hermes/cron/jobs.json }
   - { id: processes, kind: process-scan, match: ["codex exec", "claude -p", "hermes"] }
-retention: { plan_readings_days: 120, runs_days: 90, job_runs_per_job: 50, job_output_kb: 64, events_days: 30 }  # events_days applies to the audit table; task history is kept. Only finished runs expire.
+retention: { plan_readings_days: 120, runs_days: 90, job_runs_per_job: 50, job_output_kb: 64, events_days: 30, audit_max_rows: 100000 }  # events_days and audit_max_rows apply to the audit table; task history is kept. Only finished runs expire.
 ```
 
 Secrets (tokens, credentials) never go in config or the DB in plain text; config only points at files.
