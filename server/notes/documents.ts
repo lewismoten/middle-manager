@@ -18,6 +18,8 @@ const HEAD_BYTES = 8 * 1024;
 const MAX_DEPTH = 8;
 /** A collection is rescanned on read when its last scan is older than this. */
 export const RESCAN_MS = 30_000;
+/** A forced rescan (?refresh=1, signed in only) still waits this long after the last scan. */
+export const MIN_FORCED_RESCAN_MS = 2000;
 
 export interface DocumentRow {
   id: number;
@@ -343,7 +345,8 @@ export function ensureIndexed(
   for (const col of config.documents) {
     if (opts.only && col.id !== opts.only) continue;
     const last = scans.get(col.id);
-    if (!opts.force && last && now.getTime() - Date.parse(last.at) < RESCAN_MS) continue;
+    const age = last ? now.getTime() - Date.parse(last.at) : Infinity;
+    if (age < (opts.force ? MIN_FORCED_RESCAN_MS : RESCAN_MS)) continue;
     scans.set(
       col.id,
       indexCollection(db, col, config.site.timezone, now, col.private ? [] : privateRoots(config)),

@@ -74,6 +74,8 @@ export interface RetentionConfig {
   job_runs_per_job: number;
   job_output_kb: number;
   events_days: number;
+  /** The audit table keeps at most this many newest rows. */
+  audit_max_rows: number;
 }
 export interface Config {
   site: SiteConfig;
@@ -97,6 +99,7 @@ export const DEFAULT_RETENTION: RetentionConfig = {
   job_runs_per_job: 50,
   job_output_kb: 64,
   events_days: 30,
+  audit_max_rows: 100_000,
 };
 
 export const DEFAULT_CONFIG_PATH = 'config/middle-manager.yaml';
@@ -490,6 +493,13 @@ export function validateConfig(raw: unknown, source = '<memory>'): Config {
       posInt,
     ),
     events_days: c.num(retRaw, 'events_days', 'retention', DEFAULT_RETENTION.events_days, posInt),
+    audit_max_rows: c.num(
+      retRaw,
+      'audit_max_rows',
+      'retention',
+      DEFAULT_RETENTION.audit_max_rows,
+      posInt,
+    ),
   };
 
   if (c.problems.length) throw new ConfigError(source, c.problems);

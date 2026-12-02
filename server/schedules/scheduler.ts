@@ -1,6 +1,8 @@
 // Runs jobs: a croner timer per enabled job, plus "run now". One run per job at a time.
 // Shell jobs run with /bin/sh as the service user, in their own process group, with a timeout
-// (SIGTERM, then SIGKILL) and output capped at retention.job_output_kb while it streams.
+// (SIGTERM, then SIGKILL, to the group and to children that left it; see kill.ts) and output
+// capped at retention.job_output_kb while it streams. A run always ends by its timeout plus the
+// kill grace, even if a detached child still holds the output pipes.
 // Collector jobs run built-in code only. After each run the job keeps its newest
 // retention.job_runs_per_job runs (the daily retention job does the same for every job).
 
@@ -10,6 +12,7 @@ import type { Config } from '../config.ts';
 import type { Db } from '../db/index.ts';
 import { HttpError } from '../http/app.ts';
 import { capOutput } from '../retention.ts';
+import { killRunTree, newRunMarker, RUN_MARKER_VAR } from './kill.ts';
 import { runCollectorById } from './collectors.ts';
 import { startCron } from './cron.ts';
 import { getJob, getJobRun, listJobs, type JobRow, type JobRunRow } from './jobs.ts';
@@ -30,6 +33,8 @@ export interface SchedulerOptions {
 interface Active {
   runId: number;
   child?: ChildProcess;
+  /** Signals the run's whole process tree (shell jobs). */
+  kill?: (signal: NodeJS.Signals) => void;
   done: Promise<JobRunRow>;
 }
 
@@ -212,10 +217,12 @@ export class Scheduler {
         size += b.length;
       };
       let child: ChildProcess;
+      const marker = newRunMarker();
       try {
         child = spawn('/bin/sh', ['-c', job.command ?? ''], {
           stdio: ['ignore', 'pipe', 'pipe'],
           detached: true, // own process group, so a timeout stops the whole pipeline
+          env: { ...process.env, [RUN_MARKER_VAR]: marker }, // finds children that leave the group
         });
       } catch (err) {
         resolve({ exit_code: SPAWN_FAILED_EXIT, output: (err as Error).message, truncated: false });
@@ -224,18 +231,30 @@ export class Scheduler {
       entry.child = child;
       child.stdout?.on('data', collect);
       child.stderr?.on('data', collect);
-      const killGroup = (signal: NodeJS.Signals) => {
-        try {
-          if (child.pid) process.kill(-child.pid, signal);
-        } catch {
-          /* already gone */
-        }
-      };
+      const killTree = (signal: NodeJS.Signals) => killRunTree(child.pid, marker, signal);
+      entry.kill = killTree;
       let hardKill: NodeJS.Timeout | undefined;
+      let giveUp: NodeJS.Timeout | undefined;
       const timer = setTimeout(() => {
         timedOut = true;
-        killGroup('SIGTERM');
-        hardKill = setTimeout(() => killGroup('SIGKILL'), grace);
+        killTree('SIGTERM');
+        hardKill = setTimeout(() => {
+          killTree('SIGKILL');
+          // 'close' waits for every holder of the output pipes. If one survived (it cleared its
+          // environment, or there is no /proc), stop waiting for it so the job can run again.
+          giveUp = setTimeout(
+            () => {
+              child.stdout?.destroy();
+              child.stderr?.destroy();
+              settle(
+                TIMEOUT_EXIT,
+                `\n[timed out after ${job.timeout_s} s; a detached child kept its output open]`,
+              );
+            },
+            Math.min(grace, 1000),
+          );
+          giveUp.unref();
+        }, grace);
         hardKill.unref();
       }, job.timeout_s * 1000);
       timer.unref();
@@ -245,6 +264,7 @@ export class Scheduler {
         settled = true;
         clearTimeout(timer);
         clearTimeout(hardKill);
+        clearTimeout(giveUp);
         let output = Buffer.concat(chunks).toString('utf8');
         if (truncated) output = capOutput(output, this.config.retention.job_output_kb).output;
         resolve({ exit_code, output: output + extra, truncated });
@@ -266,13 +286,7 @@ export class Scheduler {
     this.started = false;
     const waits: Promise<unknown>[] = [];
     for (const a of this.active.values()) {
-      if (a.child?.pid) {
-        try {
-          process.kill(-a.child.pid, 'SIGTERM');
-        } catch {
-          /* gone */
-        }
-      }
+      a.kill?.('SIGTERM');
       waits.push(a.done.catch(() => null));
     }
     await Promise.race([Promise.all(waits), new Promise((r) => setTimeout(r, 3000).unref())]);

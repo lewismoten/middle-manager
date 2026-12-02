@@ -10,6 +10,7 @@ import {
   globToRegExp,
   indexCollection,
   listDocuments,
+  MIN_FORCED_RESCAN_MS,
   MAX_RENDER_BYTES,
 } from '../server/notes/documents.ts';
 import { renderInline, renderMarkdown, splitFrontmatter } from '../server/notes/markdown.ts';
@@ -362,5 +363,21 @@ describe('documents API', () => {
     expect((await get('/documents/abc')).status).toBe(400);
     rmSync(path.join(dir, 'pub', '2026-11-05-log.md'));
     expect((await get(`/documents/${id('Log')}`)).status).toBe(404);
+  });
+
+  it('forces a rescan with ?refresh=1 only for a signed-in request, at most every 2 s', async () => {
+    const titles = async (p: string, auth: boolean) =>
+      ((await (await get(p, auth)).json()) as { documents: { title: string }[] }).documents.map(
+        (d) => d.title,
+      );
+    await get('/documents?refresh=1', true); // a fresh scan to start from
+    writeFileSync(path.join(dir, 'pub', 'new-one.md'), '# New one\n');
+    // Without a token the request is answered from the index; no scan is forced.
+    expect(await titles('/documents?refresh=1', false)).not.toContain('New one');
+    // Signed in, but within the minimum gap since the last scan: still no scan.
+    expect(await titles('/documents?refresh=1', true)).not.toContain('New one');
+    await new Promise((ok) => setTimeout(ok, MIN_FORCED_RESCAN_MS + 50));
+    expect(await titles('/documents?refresh=1', false)).not.toContain('New one');
+    expect(await titles('/documents?refresh=1', true)).toContain('New one');
   });
 });

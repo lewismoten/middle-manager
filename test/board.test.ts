@@ -26,7 +26,12 @@ test('imports multiple board schemas including WAL, preserves notes and stable i
           : "CREATE TABLE tasks(id,name,status);INSERT INTO tasks VALUES(1,'Second','todo')",
       );
     }
-    expect(importBoards(db, root, { alpha: 'main' })).toEqual({ boards: 2, cards: 2 });
+    expect(importBoards(db, root, { alpha: 'main' })).toEqual({
+      boards: 2,
+      cards: 2,
+      cards_skipped: 0,
+      skipped: [],
+    });
     const read = () => db.prepare('SELECT * FROM tasks ORDER BY external_ref').all();
     const before = read();
     expect(before[0]).toMatchObject({ external_ref: 'hermes-kanban:alpha:1', status: 'doing' });
@@ -56,6 +61,55 @@ test('imports multiple board schemas including WAL, preserves notes and stable i
     ).toEqual(['status', 'status', 'comment', 'status']);
   } finally {
     for (const source of sources) source.close();
+    db.close();
+    rmSync(root, { force: true, recursive: true });
+  }
+});
+
+test('one malformed card is skipped and reported; the rest of the board imports', () => {
+  const root = mkdtempSync(join(tmpdir(), 'kanban-bad-'));
+  const db = memoryDb();
+  mkdirSync(join(root, 'mixed'));
+  const source = new DatabaseSync(join(root, 'mixed', 'kanban.db'));
+  try {
+    // Good cards around an unknown status, a word priority, an empty title and a missing id.
+    source.exec(`CREATE TABLE tasks(id,title,status,priority);
+      INSERT INTO tasks VALUES
+        (1,'Good one','todo',1),
+        (2,'Odd status','wontfix',2),
+        (3,'Word priority','todo','high'),
+        (4,'','todo',3),
+        (NULL,'No id','todo',4),
+        (6,'Good two','done',NULL)`);
+    const result = importBoards(db, root);
+    expect(result).toMatchObject({ boards: 1, cards: 4, cards_skipped: 2 });
+    expect(result.skipped).toEqual([
+      { board: 'mixed', ref: 'hermes-kanban:mixed:4', reason: 'A title is required' },
+      { board: 'mixed', ref: 'hermes-kanban:mixed:', reason: 'Missing card id' },
+    ]);
+    const rows = db
+      .prepare('SELECT external_ref, title, status, priority FROM tasks ORDER BY external_ref')
+      .all();
+    expect(rows).toEqual([
+      { external_ref: 'hermes-kanban:mixed:1', title: 'Good one', status: 'todo', priority: 1 },
+      {
+        external_ref: 'hermes-kanban:mixed:2',
+        title: 'Odd status',
+        status: 'backlog',
+        priority: 2,
+      },
+      {
+        external_ref: 'hermes-kanban:mixed:3',
+        title: 'Word priority',
+        status: 'todo',
+        priority: null,
+      },
+      { external_ref: 'hermes-kanban:mixed:6', title: 'Good two', status: 'done', priority: null },
+    ]);
+    // A skipped card leaves no half-written rows or events behind.
+    expect(db.prepare('SELECT COUNT(*) AS n FROM task_events').get()).toEqual({ n: 4 });
+  } finally {
+    source.close();
     db.close();
     rmSync(root, { force: true, recursive: true });
   }

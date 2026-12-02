@@ -265,19 +265,41 @@ interface Cursor {
   offset: number;
   state: unknown;
   reader: TokenReader<unknown>;
+  /** Inside an over-long line: drop bytes up to the next newline. */
+  skipping: boolean;
 }
 
 const MAX_CURSORS = 500;
+/** One read call reads at most this much; the rest is read on the next scan. */
+export const MAX_READ_BYTES = 32 * 1024 * 1024;
+/** A single line longer than this is skipped (no session record is this big). */
+export const MAX_LINE_BYTES = 4 * 1024 * 1024;
+const CHUNK_BYTES = 1024 * 1024;
 
-/** Keeps per-file read positions so growing session logs are only read once. */
+/**
+ * Keeps per-file read positions so growing session logs are only read once. Each call reads at
+ * most MAX_READ_BYTES and is linear in what it reads: a huge first read (or a file with no
+ * newlines) can't block the event loop for long, and the totals catch up over later scans.
+ */
 export class SessionTail {
   private cursors = new Map<string, Cursor>();
+  private readonly limits: { readBytes: number; lineBytes: number };
+
+  /** Limits are for tests; readBytes must be larger than lineBytes so a read always advances. */
+  constructor(limits = { readBytes: MAX_READ_BYTES, lineBytes: MAX_LINE_BYTES }) {
+    this.limits = limits;
+  }
 
   read<S>(reader: TokenReader<S>, file: string): TokenTotals {
     let c = this.cursors.get(file);
     const size = statSync(file).size;
     if (!c || c.reader !== (reader as TokenReader<unknown>) || size < c.offset) {
-      c = { offset: 0, state: reader.init(), reader: reader as TokenReader<unknown> };
+      c = {
+        offset: 0,
+        state: reader.init(),
+        reader: reader as TokenReader<unknown>,
+        skipping: false,
+      };
       if (this.cursors.size >= MAX_CURSORS) {
         const oldest = this.cursors.keys().next().value;
         if (oldest !== undefined) this.cursors.delete(oldest);
@@ -288,35 +310,63 @@ export class SessionTail {
     if (size > c.offset) {
       const fd = openSync(file, 'r');
       try {
-        const chunk = Buffer.alloc(1024 * 1024);
-        let pending = Buffer.alloc(0);
+        const end = Math.min(size, c.offset + this.limits.readBytes);
+        const chunk = Buffer.alloc(Math.min(CHUNK_BYTES, end - c.offset));
+        // The unfinished line so far, kept as pieces so a long line is not re-copied per chunk.
+        let pending: Buffer[] = [];
+        let pendingLen = 0;
         let pos = c.offset;
-        while (pos < size) {
-          const n = readSync(fd, chunk, 0, Math.min(chunk.length, size - pos), pos);
+        while (pos < end) {
+          const n = readSync(fd, chunk, 0, Math.min(chunk.length, end - pos), pos);
           if (n <= 0) break;
           pos += n;
-          let buf = Buffer.concat([pending, chunk.subarray(0, n)]);
+          const data = chunk.subarray(0, n);
+          let start = 0;
           let nl: number;
-          while ((nl = buf.indexOf(10)) >= 0) {
-            const text = buf.subarray(0, nl).toString('utf8');
-            buf = buf.subarray(nl + 1);
-            c.offset += nl + 1;
-            if (!text.trim()) continue;
-            try {
-              const o = JSON.parse(text) as unknown;
-              if (obj(o)) reader.line(state, o as Obj);
-            } catch {
-              /* a torn or foreign line: skip it */
+          while ((nl = data.indexOf(10, start)) >= 0) {
+            const piece = data.subarray(start, nl);
+            const lineLen = pendingLen + piece.length;
+            if (!c.skipping) {
+              const line = pending.length ? Buffer.concat([...pending, piece], lineLen) : piece;
+              parseLine(reader, state, line.toString('utf8'));
             }
+            c.skipping = false;
+            pending = [];
+            pendingLen = 0;
+            c.offset += lineLen + 1;
+            start = nl + 1;
           }
-          pending = Buffer.from(buf);
+          const rest = data.subarray(start);
+          if (c.skipping) {
+            c.offset += rest.length;
+          } else if (pendingLen + rest.length > this.limits.lineBytes) {
+            // Too long to be a session record: skip it rather than buffer it.
+            c.offset += pendingLen + rest.length;
+            c.skipping = true;
+            pending = [];
+            pendingLen = 0;
+          } else if (rest.length) {
+            pending.push(Buffer.from(rest)); // `chunk` is reused, so copy
+            pendingLen += rest.length;
+          }
         }
-        // A trailing line without "\n" is still being written; it is read next time.
+        // A trailing line without "\n" is still being written (or cut by the read budget);
+        // it is read again next time from c.offset.
       } finally {
         closeSync(fd);
       }
     }
     return reader.totals(state);
+  }
+}
+
+function parseLine<S>(reader: TokenReader<S>, state: S, text: string): void {
+  if (!text.trim()) return;
+  try {
+    const o = JSON.parse(text) as unknown;
+    if (obj(o)) reader.line(state, o as Obj);
+  } catch {
+    /* a torn or foreign line: skip it */
   }
 }
 

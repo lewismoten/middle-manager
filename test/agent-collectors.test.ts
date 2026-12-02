@@ -479,6 +479,43 @@ describe('token readers', () => {
     db.close();
   });
 
+  it('skips an over-long line and reads a big file in bounded steps', () => {
+    const file = path.join(dir, 'bounded.jsonl');
+    const tc = (out: number) =>
+      JSON.stringify({
+        type: 'event_msg',
+        payload: { type: 'token_count', info: { total_token_usage: { output_tokens: out } } },
+      }) + '\n';
+    // A 5,000-byte line with no newline for a long way, then normal records.
+    writeFileSync(file, tc(1) + 'x'.repeat(5000) + '\n' + tc(2));
+    const tail = new SessionTail({ readBytes: 1500, lineBytes: 600 });
+    const reads: number[] = [];
+    for (let i = 0; i < 10; i++) reads.push(tail.read(codexReader, file).tokens_out);
+    // The first read sees record 1 only; later reads skip the long line and reach record 2.
+    expect(reads[0]).toBe(1);
+    expect(reads.at(-1)).toBe(2);
+    appendFileSync(file, tc(3));
+    expect(tail.read(codexReader, file).tokens_out).toBe(3);
+    // A trailing over-long line that is still being written does not block what follows it.
+    appendFileSync(file, 'y'.repeat(2000));
+    tail.read(codexReader, file);
+    appendFileSync(file, 'y'.repeat(2000) + '\n' + tc(4));
+    for (let i = 0; i < 5; i++) tail.read(codexReader, file);
+    expect(tail.read(codexReader, file).tokens_out).toBe(4);
+  });
+
+  it('reads a newline-free 64 MB file in linear time', () => {
+    const file = path.join(dir, 'no-newlines.jsonl');
+    writeFileSync(file, Buffer.alloc(64 * 1024 * 1024, 0x78));
+    const tail = new SessionTail();
+    const t0 = performance.now();
+    tail.read(codexReader, file);
+    tail.read(codexReader, file);
+    // Was ~2 s per read (quadratic); now each read is bounded and a line is never re-copied.
+    expect(performance.now() - t0).toBeLessThan(1500);
+    rmSync(file);
+  });
+
   it('picks a reader by log_ref prefix, then by agent kind', () => {
     expect(readerFor({ agent_kind: 'other', log_ref: 'codex:abc' })?.kind).toBe('codex');
     expect(readerFor({ agent_kind: 'claude-code', log_ref: null })?.kind).toBe('claude-code');

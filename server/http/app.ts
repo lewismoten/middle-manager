@@ -1,10 +1,11 @@
-// The HTTP layer: a small router, auth for writes, an audit row per write, JSON errors and
-// static files for the built UI. No framework, on purpose (SPEC 2).
+// The HTTP layer: a small router, auth for writes, an audit row per write (bounded, see
+// audit.ts), JSON errors and static files for the built UI. No framework, on purpose (SPEC 2).
 
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Config } from '../config.ts';
 import type { Db } from '../db/index.ts';
 import { bearer, verifyToken, type Scope, type TokenInfo } from '../auth.ts';
+import { AuditLog } from './audit.ts';
 import { serveStatic } from './static.ts';
 import type { CollectorHooks } from '../schedules/collectors.ts';
 
@@ -134,24 +135,9 @@ function applyCors(req: IncomingMessage, res: ServerResponse, origins: string[])
   return true;
 }
 
-function audit(
-  state: AppState,
-  token: TokenInfo | null,
-  method: string,
-  path: string,
-  status: number,
-) {
-  try {
-    state.db
-      .prepare('INSERT INTO audit (at, token_name, method, path, status) VALUES (?, ?, ?, ?, ?)')
-      .run(new Date().toISOString(), token?.name ?? null, method, path, status);
-  } catch (err) {
-    console.error('audit insert failed:', (err as Error).message);
-  }
-}
-
 export function createApp(state: AppState, routes: Route[]) {
   const compiled = routes.map(compile);
+  const auditLog = new AuditLog(state.db, () => state.config.retention.audit_max_rows);
 
   async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
     const method = (req.method ?? 'GET').toUpperCase();
@@ -160,7 +146,10 @@ export function createApp(state: AppState, routes: Route[]) {
     const plain = bearer(req.headers.authorization);
     const token = plain ? verifyToken(state.db, plain) : null;
 
-    if (isWrite) res.on('finish', () => audit(state, token, method, url.pathname, res.statusCode));
+    if (isWrite)
+      res.on('finish', () =>
+        auditLog.record(token?.name ?? null, method, url.pathname, res.statusCode),
+      );
 
     if (isWrite && !token) {
       res.setHeader('www-authenticate', 'Bearer');
